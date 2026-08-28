@@ -20,16 +20,16 @@ Do not use this for error/status colors that have an explicit semantic meaning, 
 
 ## Core Pattern
 
-1. Sample the actual visible layer after any scrim/overlay approximation. Keep a small grid or downscaled canvas; never depend on one pixel.
-2. Convert samples to WCAG relative luminance. Use low/high percentiles (for example p10/p90) so a bright average cannot hide a dark patch.
+1. Sample the actual visible layer after any scrim/overlay approximation. Keep a small grid or downscaled canvas; never depend on one pixel. Ignore transparent pixels and any channel that is not finite. Average the remaining RGB channels for the representative color; if no sample remains, use the configured fallback path.
+2. Convert samples to WCAG relative luminance. Sort the finite luminances and clamp percentile indexes to the array bounds; use low/high percentiles (for example p10/p90) so a bright average cannot hide a dark patch.
 3. Convert the representative RGB to HSL and try a 180-degree hue rotation plus nearby complementary offsets (150/210 degrees). Hue wrapping must stay in `[0, 360)`.
 4. Search bounded saturation/lightness candidates. Prefer a light fill on a dark backdrop and a dark fill on a light backdrop. Clamp S/L to design-safe ranges such as `0.28..0.72` saturation and `0.12..0.88` lightness.
-5. Score each candidate by its minimum contrast against both luminance percentiles. Prefer candidates meeting 4.5:1 for normal text (3:1 for large text); if none pass, choose the best bounded candidate and expose the residual limitation.
-6. If sampling or readback fails (tainted canvas, missing media, zero-size frame, invalid numbers), keep a deterministic configured color or choose a conservative black/white fallback. Never throw, emit `NaN`, or flicker between choices.
+5. Score each candidate by its minimum contrast against both luminance percentiles. Use 4.5:1 for normal text; use 3:1 only when the rendered text qualifies as large (at least 18pt, or 14pt bold, matching WCAG). If none pass, choose the best bounded candidate and expose the residual limitation through the returned contrast value or an equivalent status flag.
+6. If sampling or readback fails (tainted canvas, missing media, zero-size frame, invalid numbers), validate the configured color first and keep it only if it meets the selected contrast target. Otherwise choose a deterministic black/white fallback with the better worst-case contrast. Never throw, emit `NaN`, or flicker between choices.
 
 ## Implementation
 
-Keep color math pure and testable. A reference implementation is in [`lib/font-color.js`](../../lib/font-color.js), with coverage in [`test/font-color.test.mjs`](../../test/font-color.test.mjs). UI code should only handle sampling, caching/throttling, and applying the returned hex color to a CSS variable.
+Keep color math pure and testable. A reference implementation is in [`lib/font-color.js`](../../lib/font-color.js), with coverage in [`test/font-color.test.mjs`](../../test/font-color.test.mjs). UI code should only handle sampling, finite-value validation, caching/throttling, and applying the returned hex color to a CSS variable.
 
 ```js
 const result = chooseAdaptiveFontColor(averageRgb, p10Luminance, p90Luminance);
@@ -37,7 +37,7 @@ const cssColor = rgbToHex(result.rgb);
 document.body.style.setProperty('--we-font-color', cssColor);
 ```
 
-Recompute when the wallpaper frame or relevant overlay changes, not on every render/layout tick. Keep the user-selected color as the fallback for iframe or cross-origin media that cannot be read.
+Recompute when the wallpaper frame or relevant overlay changes, not on every render/layout tick. Keep the user-selected color as the fallback for iframe or cross-origin media that cannot be read, but run the same contrast check before applying it.
 
 ## Common Mistakes
 
