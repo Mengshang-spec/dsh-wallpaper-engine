@@ -228,6 +228,52 @@ const FONT_FAMILY_LABELS = [
 function fontFamilyStack(v) {
   return FONT_FAMILY_STACKS[v] || "inherit";
 }
+
+// Adaptive typography helpers: sample the visible wallpaper, rotate its HSL
+// hue toward a complementary color, then correct saturation/lightness for
+// readable contrast. Kept local to the client bundle (the pure equivalents
+// live in lib/font-color.js for regression tests).
+function fontClamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function fontRgbToHsl(r, g, b) {
+  r = fontClamp(Number(r) / 255, 0, 1); g = fontClamp(Number(g) / 255, 0, 1); b = fontClamp(Number(b) / 255, 0, 1);
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn, l = (mx + mn) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1)); let h = 0;
+  if (d) h = mx === r ? 60 * (((g - b) / d) % 6) : (mx === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4));
+  return [(h + 360) % 360, s, l];
+}
+function fontHslToRgb(h, s, l) {
+  h = ((Number(h) % 360) + 360) % 360; s = fontClamp(Number(s), 0, 1); l = fontClamp(Number(l), 0, 1);
+  const k = (n) => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [255 * f(0), 255 * f(8), 255 * f(4)];
+}
+function fontLum(r, g, b) {
+  const lin = (v) => { v = fontClamp(Number(v) / 255, 0, 1); return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+function fontContrast(a, b) { return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }
+function fontHex(rgb) { return "#" + rgb.map((v) => fontClamp(Math.round(v), 0, 255).toString(16).padStart(2, "0")).join(""); }
+function chooseAdaptiveFont(rgb, p10, p90) {
+  const [h, sourceS] = fontRgbToHsl(...rgb), bg = fontLum(...rgb), preferLight = ((p10 + p90) / 2) < 0.179;
+  const all = [], hues = [h + 180, h + 150, h + 210];
+  for (const hue of hues) for (const sat of [0.68, 0.56, 0.46, 0.36, 0.28, Math.min(0.72, Math.max(0.28, sourceS))]) {
+    for (let i = 0; i <= 96; i++) {
+      const light = fontClamp(preferLight ? 0.62 + i * 0.009 : 0.38 - i * 0.009, 0.12, 0.88), c = fontHslToRgb(hue, sat, light), lum = fontLum(...c);
+      all.push({ color: c, hue: ((hue % 360) + 360) % 360, sat, light, contrast: Math.min(fontContrast(lum, p10), fontContrast(lum, p90)) });
+    }
+  }
+  const pass = all.filter((x) => x.contrast >= 4.5), pool = pass.length ? pass : all;
+  const targetLight = preferLight ? 0.72 : 0.28;
+  const contrastWeight = pass.length ? 0.08 : 0.35;
+  const styleWeight = 1 - contrastWeight;
+  pool.sort((a, b) => {
+    const score = (x) => x.contrast * contrastWeight
+      + (1 - Math.abs(x.sat - 0.5)) * styleWeight * 0.6
+      + (1 - Math.abs(x.light - targetLight)) * styleWeight * 0.4;
+    return score(b) - score(a);
+  });
+  return pool[0];
+}
 // 帧率上限 options (fps); 0 = 无限制. Mirror of the host whitelist.
 const FPS_CAP_VALUES = [0, 60, 48, 30, 24];
 
@@ -1775,6 +1821,44 @@ function syncLayers() {
 // every emit — i.e. twice per slider tick (handler + subscribed applyEffects)
 // and on every 500ms transcode poll — a forced synchronous layout storm.
 let lastScrimCss = "";
+let adaptiveFontColor = null;
+let adaptiveFontCanvas = null;
+let adaptiveFontSampleAt = 0;
+
+function updateAdaptiveFontColor(force = false) {
+  if (!selection.fontCustom || !selection.url || typeof document === "undefined") return;
+  const now = Date.now();
+  if (!force && now - adaptiveFontSampleAt < 700) return;
+  adaptiveFontSampleAt = now;
+  const media = document.getElementById(LAYER_ID)?.querySelector("video, img, canvas");
+  if (!media) return;
+  try {
+    const width = media.videoWidth || media.naturalWidth || media.width;
+    const height = media.videoHeight || media.naturalHeight || media.height;
+    if (!width || !height) return;
+    if (!adaptiveFontCanvas) adaptiveFontCanvas = document.createElement("canvas");
+    adaptiveFontCanvas.width = 64; adaptiveFontCanvas.height = 36;
+    const ctx = adaptiveFontCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 64, 36);
+    ctx.drawImage(media, 0, 0, width, height, 0, 0, 64, 36);
+    const data = ctx.getImageData(0, 0, 64, 36).data, lums = [], avg = [0, 0, 0];
+    for (let i = 0; i < data.length; i += 4) {
+      // Approximate the visible scrim + glass surface before choosing text.
+      const mix = 1 - selection.scrim, r = data[i] * mix + 255 * 0.14;
+      const g = data[i + 1] * mix + 255 * 0.14, b = data[i + 2] * mix + 255 * 0.14;
+      avg[0] += r; avg[1] += g; avg[2] += b; lums.push(fontLum(r, g, b));
+    }
+    const count = lums.length; avg[0] /= count; avg[1] /= count; avg[2] /= count; lums.sort((a, b) => a - b);
+    const p10 = lums[Math.floor(count * 0.1)], p90 = lums[Math.floor(count * 0.9)], chosen = chooseAdaptiveFont(avg, p10, p90);
+    const nextColor = fontHex(chosen.color);
+    if (nextColor !== adaptiveFontColor) {
+      adaptiveFontColor = nextColor;
+      document.body.style.setProperty("--we-font-color", nextColor);
+    }
+  } catch { /* tainted canvas / not ready: keep the configured fallback color */ }
+}
+
 // ── 字体自定义样式注入 ──────────────────────────────────────────────────────
 // <style id="we-font-patch"> 把 body 上注入的 --we-font-* 变量应用到整页文本：
 // - 普通文本吃 字体颜色 / 字重 / 字体族 三项（font-family 走变量，未设时回退
@@ -1916,11 +2000,15 @@ function applyEffects() {
 
   // 字体自定义（#57 精简回归版）：开关关闭 → 清空变量与样式表，恢复原生外观。
   if (selection.fontCustom) {
-    s.setProperty("--we-font-color", selection.fontColor);
+    // Prefer the sampled HSL-complement color; the picker remains a safe
+    // fallback for iframe/tainted-canvas wallpapers that cannot be sampled.
+    s.setProperty("--we-font-color", adaptiveFontColor || selection.fontColor);
     s.setProperty("--we-font-weight", String(selection.fontWeight));
     s.setProperty("--we-font-family", fontFamilyStack(selection.fontFamily));
     applyFontStyles();
+    updateAdaptiveFontColor();
   } else {
+    adaptiveFontColor = null;
     s.removeProperty("--we-font-color");
     s.removeProperty("--we-font-weight");
     s.removeProperty("--we-font-family");
@@ -5069,8 +5157,11 @@ function apply(ctx) {
       }
       syncLayers();
       applyEffects();
+      const fontSampler = typeof setInterval === "function"
+        ? setInterval(() => updateAdaptiveFontColor(true), 1200) : null;
       return () => {
         disposed = true;
+        if (fontSampler !== null && typeof clearInterval === "function") clearInterval(fontSampler);
         unsub();
         unsubEffects();
         if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
